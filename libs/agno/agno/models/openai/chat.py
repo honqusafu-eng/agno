@@ -493,6 +493,9 @@ class OpenAIChat(Model):
         except ModelAuthenticationError as e:
             log_error(f"Model authentication error from OpenAI API: {str(e)}")
             raise e
+        except ModelProviderError as e:
+            log_error(f"Error from OpenAI API: {str(e)}")
+            raise e
         except Exception as e:
             log_error(f"Error from OpenAI API: {str(e)}")
             raise ModelProviderError(message=str(e), model_name=self.name, model_id=self.id) from e
@@ -583,6 +586,9 @@ class OpenAIChat(Model):
         except ModelAuthenticationError as e:
             log_error(f"Model authentication error from OpenAI API: {str(e)}")
             raise e
+        except ModelProviderError as e:
+            log_error(f"Error from OpenAI API: {str(e)}")
+            raise e
         except Exception as e:
             log_error(f"Error from OpenAI API: {str(e)}")
             raise ModelProviderError(message=str(e), model_name=self.name, model_id=self.id) from e
@@ -669,6 +675,9 @@ class OpenAIChat(Model):
             ) from e
         except ModelAuthenticationError as e:
             log_error(f"Model authentication error from OpenAI API: {str(e)}")
+            raise e
+        except ModelProviderError as e:
+            log_error(f"Error from OpenAI API: {str(e)}")
             raise e
         except Exception as e:
             log_error(f"Error from OpenAI API: {str(e)}")
@@ -759,6 +768,9 @@ class OpenAIChat(Model):
         except ModelAuthenticationError as e:
             log_error(f"Model authentication error from OpenAI API: {str(e)}")
             raise e
+        except ModelProviderError as e:
+            log_error(f"Error from OpenAI API: {str(e)}")
+            raise e
         except Exception as e:
             log_error(f"Error from OpenAI API: {str(e)}")
             raise ModelProviderError(message=str(e), model_name=self.name, model_id=self.id) from e
@@ -818,6 +830,99 @@ class OpenAIChat(Model):
 
         return response.choices[0].finish_reason is not None
 
+    @staticmethod
+    def _extract_http_status_code(raw_code: Any) -> Optional[int]:
+        if isinstance(raw_code, int) and not isinstance(raw_code, bool) and 100 <= raw_code <= 599:
+            return raw_code
+        if isinstance(raw_code, str):
+            stripped = raw_code.strip()
+            if stripped.isdigit():
+                parsed = int(stripped)
+                if 100 <= parsed <= 599:
+                    return parsed
+        return None
+
+    def _raise_if_error_payload(self, response: Any) -> None:
+        """Raise a structured Agno error when an HTTP 200 payload carries an error envelope."""
+        raw_extra = getattr(response, "model_extra", None)
+        model_extra: Dict[str, Any] = raw_extra if isinstance(raw_extra, dict) else {}
+
+        raw_error = getattr(response, "error", None)
+        if raw_error is None:
+            raw_error = model_extra.get("error")
+
+        error_message: Optional[str] = None
+        raw_code: Any = None
+
+        if raw_error:
+            if isinstance(raw_error, dict):
+                msg = (
+                    raw_error.get("message")
+                    or raw_error.get("msg")
+                    or raw_error.get("detail")
+                    or model_extra.get("message")
+                )
+                error_message = str(msg) if msg else "Unknown model error"
+                raw_code = raw_error.get("code")
+                if raw_code is None:
+                    raw_code = raw_error.get("status")
+            elif isinstance(raw_error, str):
+                error_message = raw_error
+            elif isinstance(raw_error, bool):
+                msg = model_extra.get("message") or model_extra.get("msg") or model_extra.get("detail")
+                error_message = str(msg) if msg else "Unknown model error"
+            else:
+                error_message = str(raw_error)
+
+            if raw_code is None:
+                raw_code = (
+                    model_extra.get("code")
+                    if model_extra.get("code") is not None
+                    else (model_extra.get("status_code") or model_extra.get("status"))
+                )
+        elif model_extra.get("success") is False:
+            msg = model_extra.get("message") or model_extra.get("msg") or model_extra.get("detail")
+            error_message = str(msg) if msg else "Unknown model error"
+            raw_code = (
+                model_extra.get("code")
+                if model_extra.get("code") is not None
+                else (model_extra.get("status_code") or model_extra.get("status"))
+            )
+
+        if error_message is None:
+            return
+
+        status_code = self._extract_http_status_code(raw_code)
+        code_slug = raw_code.strip().lower() if isinstance(raw_code, str) else ""
+
+        if status_code in (401, 403) or (
+            status_code is None
+            and code_slug
+            in {"invalid_api_key", "unauthorized", "authentication_error", "permission_denied", "forbidden"}
+        ):
+            raise ModelAuthenticationError(
+                message=error_message,
+                status_code=status_code or 401,
+                model_name=self.name,
+            )
+
+        if code_slug == "context_length_exceeded":
+            raise ContextWindowExceededError(
+                message=error_message,
+                status_code=status_code or 400,
+                model_name=self.name,
+                model_id=self.id,
+            )
+
+        raise ModelProviderError.classify(
+            ModelProviderError(
+                message=error_message,
+                status_code=status_code if status_code is not None else 502,
+                model_name=self.name,
+                model_id=self.id,
+            )
+        )
+
     def _parse_provider_response(
         self,
         response: ChatCompletion,
@@ -828,15 +933,23 @@ class OpenAIChat(Model):
         """
         model_response = ModelResponse()
 
-        if hasattr(response, "error") and response.error:  # type: ignore
+        self._raise_if_error_payload(response)
+
+        if not response.choices:
             raise ModelProviderError(
-                message=response.error.get("message", "Unknown model error"),  # type: ignore
+                message="Model provider returned an empty response with no choices.",
                 model_name=self.name,
                 model_id=self.id,
             )
 
         # Get response message
         response_message = response.choices[0].message
+        if response_message is None:
+            raise ModelProviderError(
+                message="Model provider returned a choice without a message.",
+                model_name=self.name,
+                model_id=self.id,
+            )
 
         # Add role
         if response_message.role is not None:
@@ -930,6 +1043,8 @@ class OpenAIChat(Model):
             ModelResponse: Parsed response data
         """
         model_response = ModelResponse()
+
+        self._raise_if_error_payload(response_delta)
 
         if response_delta.choices and len(response_delta.choices) > 0:
             choice_delta: ChoiceDelta = response_delta.choices[0].delta

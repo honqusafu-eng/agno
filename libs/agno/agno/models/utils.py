@@ -91,6 +91,7 @@ _PROVIDERS: Dict[str, Tuple[str, str, str, str]] = {
     "xai": ("agno.models.xai", "xAI", "xAI", "xai"),
     "xai-responses": ("agno.models.xai", "xAIResponses", "xAIResponses", "xai"),
     "xiaomi": ("agno.models.xiaomi", "MiMo", "MiMo", "xiaomi mimo"),
+    "xindu": ("agno.models.xindu", "Xindu", "Xindu", "xindu"),
     "yapi": ("agno.models.yapi", "YAPI", "YAPI", "yapi"),
 }
 
